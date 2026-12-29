@@ -320,7 +320,6 @@ class EpornerProvider : MainAPI() {
 
         return newMovieSearchResponse(title, abs, TvType.NSFW) {
             this.posterUrl = poster
-            this.duration = parseDuration(selectFirst("span.mbtim")?.text())
             this.quality = parseSearchQuality(qualityText)
         }
     }
