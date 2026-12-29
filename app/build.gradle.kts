@@ -46,5 +46,6 @@ dependencies {
     compileOnly("com.github.recloudstream:cloudstream:master-SNAPSHOT")
     compileOnly("com.github.Blatzar:NiceHttp:0.4.18")
     compileOnly("com.google.code.gson:gson:2.10.1")
+    compileOnly("org.jspecify:jspecify:1.0.0")
     compileOnly("org.jsoup:jsoup:1.22.1")
 }
