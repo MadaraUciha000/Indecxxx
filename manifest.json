@@ -1,0 +1,13 @@
+{
+  "name": "Eporner",
+  "description": "Eporner adult video provider with categories and pornstar browsing",
+  "version": 2,
+  "tvTypes": ["NSFW"],
+  "language": "en",
+  "internalName": "Eporner",
+  "pluginClassName": "com.venice.eporner.EpornerPlugin",
+  "authors": ["Venice"],
+  "iconUrl": "https://www.eporner.com/favicon.ico",
+  "url": "https://www.eporner.com",
+  "status": 1
+}

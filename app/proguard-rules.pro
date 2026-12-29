@@ -1,0 +1,5 @@
+-keep class com.venice.eporner.** { *; }
+-keep class com.lagradost.cloudstream3.** { *; }
+-dontwarn com.lagradost.**
+-dontwarn kotlinx.**
+-dontwarn okhttp3.**
