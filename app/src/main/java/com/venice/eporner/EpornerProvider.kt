@@ -7,19 +7,25 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.Actor
+import com.lagradost.cloudstream3.ActorData
+import com.lagradost.cloudstream3.SearchQuality
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
+import com.lagradost.cloudstream3.fixUrl
+import com.lagradost.cloudstream3.fixUrlNull
 import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
+import com.lagradost.cloudstream3.utils.newExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
-import com.lagradost.cloudstream3.utils.SubtitleFile
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -126,6 +132,7 @@ class EpornerProvider : MainAPI() {
 
         val actors = doc.select("li.vit-pornstar a").map { it.text().trim() }
             .filter { it.isNotBlank() }.distinct()
+            .map { ActorData(Actor(it)) }
 
         val recommendations = doc.select("#relateddiv div.mb[data-id]")
             .mapNotNull { it.toSearchResult() }
@@ -155,7 +162,7 @@ class EpornerProvider : MainAPI() {
         var emitted = false
         val seen = HashSet<String>()
 
-        fun emit(src: String?, label: String, type: ExtractorLinkType, quality: Int) {
+        suspend fun emit(src: String?, label: String, type: ExtractorLinkType, quality: Int) {
             val clean = src?.replace("\\/", "/")?.trim()?.takeIf { it.startsWith("http") } ?: return
             if (!seen.add(clean)) return
             emitted = true
@@ -314,7 +321,7 @@ class EpornerProvider : MainAPI() {
         return newMovieSearchResponse(title, abs, TvType.NSFW) {
             this.posterUrl = poster
             this.duration = parseDuration(selectFirst("span.mbtim")?.text())
-            this.quality = parseQuality(qualityText)
+            this.quality = parseSearchQuality(qualityText)
         }
     }
 
@@ -325,7 +332,7 @@ class EpornerProvider : MainAPI() {
             this.name = item.name
             this.posterUrl = item.posterUrl
             this.episode = index
-            this.runTime = item.duration
+            this.runTime = parseDuration(selectFirst("span.mbtim")?.text())
         }
     }
 
@@ -396,6 +403,16 @@ class EpornerProvider : MainAPI() {
         }
     }
 
+    private fun parseSearchQuality(text: String?): SearchQuality? {
+        val upper = text?.uppercase() ?: return null
+        return when {
+            upper.contains("4K") || upper.contains("2160") -> SearchQuality.FourK
+            upper.contains("1080") || upper.contains("720") || upper.contains("HD") -> SearchQuality.HD
+            upper.contains("480") || upper.contains("360") || upper.contains("SD") -> SearchQuality.SD
+            else -> null
+        }
+    }
+
     private fun slugToTitle(href: String): String {
         val slug = href.trimEnd('/').substringAfterLast('/')
             .replace(Regex("""^[A-Za-z0-9]{9,13}$"""), "")
@@ -408,7 +425,9 @@ class EpornerProvider : MainAPI() {
     private fun JsonElement?.srcOrNull(): String? = when {
         this == null || isJsonNull -> null
         isJsonPrimitive -> asString.takeIf { it.isNotBlank() }
-        isJsonObject -> get("src")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+        isJsonObject -> asJsonObject.get("src")?.let { value ->
+            value.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() }
+        }
         else -> null
     }
 }
