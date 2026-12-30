@@ -53,7 +53,8 @@ class EpornerProvider : MainAPI() {
 
     private val xhrHeaders = baseHeaders + mapOf(
         "X-Requested-With" to "XMLHttpRequest",
-        "Accept" to "application/json, text/javascript, */*; q=0.01"
+        "Accept" to "application/json, text/javascript, */*; q=0.01",
+        "Origin" to "https://www.eporner.com"
     )
 
     override val mainPage = mainPageOf(
@@ -168,83 +169,122 @@ class EpornerProvider : MainAPI() {
         val seen = HashSet<String>()
 
         suspend fun emit(src: String?, label: String, type: ExtractorLinkType, quality: Int) {
-            val clean = src?.let { Parser.unescapeEntities(it.replace("\\/", "/"), false) }
-                ?.trim()?.takeIf { it.startsWith("http") } ?: return
+            val clean = src?.let { normalizeMediaUrl(it) } ?: return
             if (!seen.add(clean)) return
             emitted = true
             callback.invoke(newExtractorLink(this.name, label, clean, type) {
                 this.referer = data
+                this.headers = mapOf(
+                    "Origin" to "https://www.eporner.com",
+                    "Referer" to data
+                )
                 this.quality = quality
             })
         }
 
-        // 1. direct per-quality MP4 from the download panel (h264 only, AV1 skipped)
-        Regex("""https?://www\.eporner\.com/dload/[^"'\s\\]+?\.mp4""")
+        // Prefer the site's per-quality MP4 downloads; these do not depend on the hash API.
+        Regex("""https?://www\.eporner\.com/dload/[^"'\s\\<>]+?\.mp4(?:\?[^"'\s\\<>]*)?""")
             .findAll(html)
-            .map { it.value.replace("\\/", "/") }
-            .filter { !it.contains("-av1") }
-            .forEach { src ->
+            .map { it.value }
+            .filterNot { it.contains("-av1", ignoreCase = true) }
+            .mapNotNull { src ->
                 val q = Regex("""/(\d{3,4})/""").find(src)?.groupValues?.get(1)?.toIntOrNull()
-                    ?: parseQuality(src) ?: Qualities.Unknown.value
-                emit(src, "$name ${q}p", ExtractorLinkType.VIDEO, q)
+                    ?: parseQuality(src) ?: return@mapNotNull null
+                q to src
+            }
+            .distinctBy { it.second }
+            .sortedByDescending { it.first }
+            .forEach { (quality, src) ->
+                emit(src, "$name ${quality}p", ExtractorLinkType.VIDEO, quality)
             }
 
-        // 2. canonical single-file source advertised in ld+json / data-vid
-        val contentUrl = Regex(""""contentUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
-            ?: doc.selectFirst("[data-vid]")?.attr("data-vid")?.takeIf { it.isNotBlank() }
-                ?.let {
-                    when {
-                        it.startsWith("http", ignoreCase = true) -> it
-                        it.startsWith("//") -> "https:$it"
-                        else -> "https://gvideo.eporner.com/${it.trimStart('/')}"
-                    }
-                }
-        emit(contentUrl, "$name Direct", ExtractorLinkType.VIDEO, Qualities.Unknown.value)
-
-        // 3. hash endpoint (HLS + MP4 ladder) when the page exposes a hash
+        // The hash API is session-bound; refresh the page once if it rejects the first hash.
         val videoIdPattern = Regex("""/(?:video-|hd-porn/)([A-Za-z0-9]+)""")
-        val vid = ldJson(doc).string("url")?.let { videoIdPattern.find(it)?.groupValues?.get(1) }
+        val initialVid = ldJson(doc).string("url")?.let { videoIdPattern.find(it)?.groupValues?.get(1) }
             ?: videoIdPattern.find(data)?.groupValues?.get(1)
             ?: Regex("""EP\.video\.player\.vid\s*=\s*['"]([A-Za-z0-9]+)['"]""").find(html)?.groupValues?.get(1)
+        val hashPattern = Regex("""EP\.video\.player\.hash\s*=\s*['"]([A-Za-z0-9]+)['"]""")
+        val jsonHashPattern = Regex(""""hash"\s*:\s*"([A-Za-z0-9]+)"""")
 
-        val hash = Regex("""EP\.video\.player\.hash\s*=\s*['"]([A-Za-z0-9]+)['"]""").find(html)?.groupValues?.get(1)
-            ?: Regex(""""hash"\s*:\s*"([A-Za-z0-9]+)"""").find(html)?.groupValues?.get(1)
+        if (!emitted && initialVid != null) {
+            for (attempt in 0..1) {
+                val page = if (attempt == 0) doc else fetch(data)
+                if (isChallengePage(page)) {
+                    if (attempt == 0) continue
+                    throw ErrorLoadingException("Eporner returned a verification challenge. Playback cannot continue until the site is accessible.")
+                }
+                val pageHtml = if (attempt == 0) html else page.outerHtml()
+                val vid = ldJson(page).string("url")
+                    ?.let { videoIdPattern.find(it)?.groupValues?.get(1) }
+                    ?: videoIdPattern.find(data)?.groupValues?.get(1)
+                    ?: Regex("""EP\.video\.player\.vid\s*=\s*['"]([A-Za-z0-9]+)['"]""")
+                        .find(pageHtml)?.groupValues?.get(1)
+                    ?: initialVid
+                val hash = hashPattern.find(pageHtml)?.groupValues?.get(1)
+                    ?: jsonHashPattern.find(pageHtml)?.groupValues?.get(1)
+                    ?: continue
 
-        if (vid != null && hash != null) {
-            val endpoint = "$mainUrl/xhr/video/$vid" +
-                "?hash=$hash&domain=www.eporner.com&fallback=false&supported_formats=dash,hls,mp4"
-            val body = app.get(endpoint, headers = xhrHeaders).text
-            val xhrResponse = runCatching { JsonParser.parseString(body) }
-                .getOrElse { throw ErrorLoadingException("Eporner's stream API did not return valid JSON.") }
-            val sources = xhrResponse.takeIf { it.isJsonObject }
-                ?.asJsonObject
-                ?.getAsJsonObject("sources")
+                val endpoint = "$mainUrl/xhr/video/$vid" +
+                    "?hash=$hash&domain=www.eporner.com&fallback=false&supported_formats=dash,hls,mp4"
+                val body = app.get(
+                    endpoint,
+                    headers = xhrHeaders + mapOf("Referer" to data)
+                ).text
+                val response = runCatching { JsonParser.parseString(body) }.getOrNull()
+                if (response == null) {
+                    if (attempt == 0) continue
+                    throw ErrorLoadingException("Eporner's stream API did not return valid JSON.")
+                }
+                val obj = response.takeIf { it.isJsonObject }?.asJsonObject
+                val code = obj?.get("code")?.takeIf { it.isJsonPrimitive }?.asInt
+                val available = obj?.get("available")?.takeIf { it.isJsonPrimitive }?.asBoolean
+                if (code != 0 || available != true) {
+                    if (attempt == 0 && code == 3) continue
+                    break
+                }
 
-            sources?.getAsJsonObject("hls")?.entrySet()?.forEach { (_, value) ->
-                emit(value.srcOrNull(), "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value)
-            }
-            sources?.getAsJsonObject("mp4")?.entrySet()?.forEach { (key, value) ->
-                emit(
-                    value.srcOrNull(),
-                    "$name $key",
-                    ExtractorLinkType.VIDEO,
-                    parseQuality(key) ?: getQualityFromName(key)
-                )
+                val sources = obj.getAsJsonObject("sources")
+                sources?.getAsJsonObject("hls")?.entrySet()?.forEach { (_, value) ->
+                    emit(value.srcOrNull(), "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value)
+                }
+                sources?.getAsJsonObject("mp4")?.entrySet()?.forEach { (key, value) ->
+                    emit(
+                        value.srcOrNull(),
+                        "$name $key",
+                        ExtractorLinkType.VIDEO,
+                        parseQuality(key) ?: getQualityFromName(key)
+                    )
+                }
+                break
             }
         }
 
-        // 4. last resort: any plain media URL in the document
+        // Last-resort media URL sweep; normalize and reject placeholder URLs before emission.
         if (!emitted) {
-            Regex("""https?://[^"'\s\\]+?\.mp4[^"'\s\\]*""").findAll(html)
-                .map { it.value.replace("\\/", "/") }
+            Regex("""https?://[^"'\s\\<>]+?\.mp4[^"'\s\\<>]*""").findAll(html)
+                .map { it.value }
                 .forEach { emit(it, name, ExtractorLinkType.VIDEO, Qualities.Unknown.value) }
-            Regex("""https?://[^"'\s\\]+?\.m3u8[^"'\s\\]*""").findAll(html)
-                .map { it.value.replace("\\/", "/") }
+            Regex("""https?://[^"'\s\\<>]+?\.m3u8[^"'\s\\<>]*""").findAll(html)
+                .map { it.value }
                 .forEach { emit(it, "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value) }
         }
 
+        // gvideo is last because it may reject otherwise valid hotlink requests.
         if (!emitted) {
-            throw ErrorLoadingException("Eporner did not provide any playable stream URLs.")
+            val contentUrl = Regex(""""contentUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
+                ?: doc.selectFirst("[data-vid]")?.attr("data-vid")?.takeIf { it.isNotBlank() }
+                    ?.let {
+                        when {
+                            it.startsWith("http", ignoreCase = true) -> it
+                            it.startsWith("//") -> "https:$it"
+                            else -> "https://gvideo.eporner.com/${it.trimStart('/')}"
+                        }
+                    }
+            emit(contentUrl, "$name Direct", ExtractorLinkType.VIDEO, Qualities.Unknown.value)
+        }
+
+        if (!emitted) {
+            throw ErrorLoadingException("Eporner did not provide any playable stream URLs. Challenge bypass is not supported.")
         }
         return true
     }
@@ -260,6 +300,14 @@ class EpornerProvider : MainAPI() {
         return "just a moment" in title ||
             "verify you are human" in text ||
             "proof of work" in text
+    }
+
+    private fun normalizeMediaUrl(raw: String): String? {
+        val clean = Parser.unescapeEntities(raw.replace("\\/", "/"), false).trim()
+        if (clean.contains("/na.mp4", ignoreCase = true)) return null
+        val uri = runCatching { java.net.URI(clean) }.getOrNull() ?: return null
+        if (uri.scheme !in setOf("http", "https") || uri.host.isNullOrBlank()) return null
+        return clean
     }
 
     private suspend fun fetch(url: String): Document {
