@@ -1,7 +1,7 @@
 {
   "name": "Eporner",
   "description": "Eporner adult video provider with categories and pornstar browsing",
-  "version": 2,
+  "version": 3,
   "tvTypes": ["NSFW"],
   "language": "en",
   "internalName": "Eporner",

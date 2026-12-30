@@ -3,6 +3,7 @@ package com.venice.eporner
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import com.lagradost.cloudstream3.Episode
+import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
@@ -29,6 +30,7 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
 import java.net.URLEncoder
 
 class EpornerProvider : MainAPI() {
@@ -158,16 +160,20 @@ class EpornerProvider : MainAPI() {
     ): Boolean {
         val doc = fetch(data)
         val html = doc.outerHtml()
+        if (isChallengePage(doc)) {
+            throw ErrorLoadingException("Eporner returned a verification challenge. Playback cannot continue until the site is accessible.")
+        }
 
         var emitted = false
         val seen = HashSet<String>()
 
         suspend fun emit(src: String?, label: String, type: ExtractorLinkType, quality: Int) {
-            val clean = src?.replace("\\/", "/")?.trim()?.takeIf { it.startsWith("http") } ?: return
+            val clean = src?.let { Parser.unescapeEntities(it.replace("\\/", "/"), false) }
+                ?.trim()?.takeIf { it.startsWith("http") } ?: return
             if (!seen.add(clean)) return
             emitted = true
             callback.invoke(newExtractorLink(this.name, label, clean, type) {
-                this.referer = mainUrl
+                this.referer = data
                 this.quality = quality
             })
         }
@@ -186,38 +192,44 @@ class EpornerProvider : MainAPI() {
         // 2. canonical single-file source advertised in ld+json / data-vid
         val contentUrl = Regex(""""contentUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
             ?: doc.selectFirst("[data-vid]")?.attr("data-vid")?.takeIf { it.isNotBlank() }
-                ?.let { "https://gvideo.eporner.com/${it.trimStart('/')}" }
+                ?.let {
+                    when {
+                        it.startsWith("http", ignoreCase = true) -> it
+                        it.startsWith("//") -> "https:$it"
+                        else -> "https://gvideo.eporner.com/${it.trimStart('/')}"
+                    }
+                }
         emit(contentUrl, "$name Direct", ExtractorLinkType.VIDEO, Qualities.Unknown.value)
 
         // 3. hash endpoint (HLS + MP4 ladder) when the page exposes a hash
-        val vid = ldJson(doc).string("url")?.let { Regex("""/video-([A-Za-z0-9]+)""").find(it)?.groupValues?.get(1) }
-            ?: Regex("""/video-([A-Za-z0-9]+)""").find(data)?.groupValues?.get(1)
+        val videoIdPattern = Regex("""/(?:video-|hd-porn/)([A-Za-z0-9]+)""")
+        val vid = ldJson(doc).string("url")?.let { videoIdPattern.find(it)?.groupValues?.get(1) }
+            ?: videoIdPattern.find(data)?.groupValues?.get(1)
             ?: Regex("""EP\.video\.player\.vid\s*=\s*['"]([A-Za-z0-9]+)['"]""").find(html)?.groupValues?.get(1)
 
         val hash = Regex("""EP\.video\.player\.hash\s*=\s*['"]([A-Za-z0-9]+)['"]""").find(html)?.groupValues?.get(1)
             ?: Regex(""""hash"\s*:\s*"([A-Za-z0-9]+)"""").find(html)?.groupValues?.get(1)
 
         if (vid != null && hash != null) {
-            runCatching {
-                val endpoint = "$mainUrl/xhr/video/$vid" +
-                    "?hash=$hash&domain=www.eporner.com&fallback=false&supported_formats=dash,hls,mp4"
-                val body = app.get(endpoint, headers = xhrHeaders).text
-                val sources = JsonParser.parseString(body)
-                    .takeIf { it.isJsonObject }
-                    ?.asJsonObject
-                    ?.getAsJsonObject("sources")
+            val endpoint = "$mainUrl/xhr/video/$vid" +
+                "?hash=$hash&domain=www.eporner.com&fallback=false&supported_formats=dash,hls,mp4"
+            val body = app.get(endpoint, headers = xhrHeaders).text
+            val xhrResponse = runCatching { JsonParser.parseString(body) }
+                .getOrElse { throw ErrorLoadingException("Eporner's stream API did not return valid JSON.") }
+            val sources = xhrResponse.takeIf { it.isJsonObject }
+                ?.asJsonObject
+                ?.getAsJsonObject("sources")
 
-                sources?.getAsJsonObject("hls")?.entrySet()?.forEach { (_, value) ->
-                    emit(value.srcOrNull(), "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value)
-                }
-                sources?.getAsJsonObject("mp4")?.entrySet()?.forEach { (key, value) ->
-                    emit(
-                        value.srcOrNull(),
-                        "$name $key",
-                        ExtractorLinkType.VIDEO,
-                        parseQuality(key) ?: getQualityFromName(key)
-                    )
-                }
+            sources?.getAsJsonObject("hls")?.entrySet()?.forEach { (_, value) ->
+                emit(value.srcOrNull(), "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value)
+            }
+            sources?.getAsJsonObject("mp4")?.entrySet()?.forEach { (key, value) ->
+                emit(
+                    value.srcOrNull(),
+                    "$name $key",
+                    ExtractorLinkType.VIDEO,
+                    parseQuality(key) ?: getQualityFromName(key)
+                )
             }
         }
 
@@ -231,13 +243,24 @@ class EpornerProvider : MainAPI() {
                 .forEach { emit(it, "$name HLS", ExtractorLinkType.M3U8, Qualities.Unknown.value) }
         }
 
-        return emitted
+        if (!emitted) {
+            throw ErrorLoadingException("Eporner did not provide any playable stream URLs.")
+        }
+        return true
     }
 
     // ---------------------------------------------------------------- helpers
 
     private fun isVideoUrl(url: String) =
         Regex("""/(?:video-|hd-porn/)[A-Za-z0-9]+""").containsMatchIn(url)
+
+    private fun isChallengePage(doc: Document): Boolean {
+        val title = doc.title().lowercase()
+        val text = doc.body()?.text()?.lowercase().orEmpty()
+        return "just a moment" in title ||
+            "verify you are human" in text ||
+            "proof of work" in text
+    }
 
     private suspend fun fetch(url: String): Document {
         val response = app.get(url, headers = baseHeaders)
