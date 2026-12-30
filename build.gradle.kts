@@ -33,6 +33,14 @@ tasks.register("make") {
                 zos.closeEntry()
             }
         }
+        file("repo.json").copyTo(File(outDir, "repo.json"), overwrite = true)
+        val pluginsFile = File(outDir, "plugins.json")
+        pluginsFile.writeText(
+            file("plugins.json").readText().replace(
+                Regex(""""fileSize":\s*\d+"""),
+                """"fileSize": ${outFile.length()}"""
+            )
+        )
         println("Plugin built -> ${outFile.absolutePath}")
     }
 }

@@ -1,0 +1,8 @@
+{
+  "name": "Venice CS3 Repo",
+  "description": "Single-provider NSFW repo: Eporner",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/MadaraUciha000/Indecxxx/main/plugins.json"
+  ]
+}

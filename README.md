@@ -11,5 +11,12 @@ Single-provider NSFW extension. Verified against live markup:
 ## Local build
 
 ```bash
-gradle wrapper --gradle-version 8.6
-./gradlew make          # -> build/cs/Eporner.cs
+gradle make
+```
+
+The build outputs `Eporner.cs`, `plugins.json`, and `repo.json` under `build/cs/`.
+GitHub Actions runs the same Gradle build and uploads these files as the
+`eporner-cloudstream-repo` artifact; it does not deploy GitHub Pages.
+
+Add the repository in CloudStream with:
+`https://raw.githubusercontent.com/MadaraUciha000/Indecxxx/main/repo.json`.
